@@ -17,12 +17,14 @@ import {
   PROTOCOL_VERSION,
   SDK_VERSION,
   MSG,
+  type DeviceInfo,
   type EnclaveInitConfig,
   type EnclaveToHost,
   type HostRawEvent,
   type HostToEnclave,
   type ProctorEvent,
 } from '../shared/protocol';
+import { collectDeviceInfo, inspectMediaDevices } from '../shared/device';
 
 /**
  * Where ProctorLink hosts the enclave. Customers can omit `enclaveUrl` and get
@@ -126,6 +128,55 @@ export interface CreateSessionOptions {
    * the exam with `beginCapture()` when the candidate is ready.
    */
   autoStartCapture?: boolean;
+  /**
+   * Opt-in periodic screen sharing via `getDisplayMedia()`. Default false.
+   * Passing `true` enables `{ mode: 'optional' }` with default cadence/quality.
+   * Call `session.requestScreenShare()` inside a user click handler to start.
+   */
+  screenShare?: boolean | ScreenShareOptions;
+  /**
+   * Collect non-intrusive device, browser, display and peripheral telemetry
+   * (`device.info` event). Default true.
+   */
+  collectDeviceInfo?: boolean;
+}
+
+export interface ScreenShareOptions {
+  /**
+   * Whether screen sharing is required or optional. When `screenShare: true`
+   * is passed, this defaults to `'optional'`.
+   */
+  mode?: 'required' | 'optional';
+  /** Screen keyframe capture cadence in ms. Default 30000. */
+  intervalMs?: number;
+  /**
+   * Reject window or browser-tab shares and require an entire monitor
+   * (`track.getSettings().displaySurface === 'monitor'`). Default false.
+   */
+  requireEntireScreen?: boolean;
+  /** Maximum captured frame width (height scales proportionally). Default 1280. */
+  maxWidth?: number;
+  /** JPEG compression quality (0..1). Default 0.65. */
+  quality?: number;
+}
+
+export type ScreenShareState = 'granted' | 'denied' | 'rejected' | 'stopped';
+
+export interface ScreenShareEvent {
+  state: ScreenShareState;
+  displaySurface?: string;
+  width?: number;
+  height?: number;
+  error?: string;
+}
+
+export interface ScreenShareResult {
+  granted: boolean;
+  displaySurface?: string;
+  width?: number;
+  height?: number;
+  error?: string;
+  rejectedReason?: 'not-entire-screen';
 }
 
 export type SessionEventMap = {
@@ -133,6 +184,8 @@ export type SessionEventMap = {
   ready: void;
   /** Camera permission resolved. */
   permission: { camera: 'granted' | 'denied'; error?: string };
+  /** Screen share state resolved or changed (granted, denied, rejected, stopped). */
+  screen: ScreenShareEvent;
   /** A sequenced proctoring event. This is the stream the host app stores. */
   event: ProctorEvent;
   /** A non-fatal SDK error. */
@@ -158,8 +211,38 @@ function decodeSessionIdFromJwt(jwt: string): string | undefined {
   }
 }
 
+interface NormalizedScreenOptions {
+  mode: 'required' | 'optional';
+  intervalMs: number;
+  requireEntireScreen: boolean;
+  maxWidth: number;
+  quality: number;
+}
+
+const DEFAULT_SCREEN_OPTIONS: NormalizedScreenOptions = {
+  mode: 'optional',
+  intervalMs: 30000,
+  requireEntireScreen: false,
+  maxWidth: 1280,
+  quality: 0.65,
+};
+
+function normalizeScreenOptions(opt?: boolean | ScreenShareOptions): NormalizedScreenOptions {
+  if (!opt || opt === true) return { ...DEFAULT_SCREEN_OPTIONS };
+  return {
+    mode: opt.mode ?? DEFAULT_SCREEN_OPTIONS.mode,
+    intervalMs: opt.intervalMs ?? DEFAULT_SCREEN_OPTIONS.intervalMs,
+    requireEntireScreen: opt.requireEntireScreen ?? DEFAULT_SCREEN_OPTIONS.requireEntireScreen,
+    maxWidth: opt.maxWidth ?? DEFAULT_SCREEN_OPTIONS.maxWidth,
+    quality: opt.quality ?? DEFAULT_SCREEN_OPTIONS.quality,
+  };
+}
+
 export class ProctorSession {
-  private readonly opts: Required<Omit<CreateSessionOptions, 'mount'>> & { mount?: HTMLElement };
+  private readonly opts: Required<Omit<CreateSessionOptions, 'mount' | 'screenShare'>> & {
+    mount?: HTMLElement;
+  };
+  private readonly screenOpts: NormalizedScreenOptions;
   private readonly enclaveOrigin: string;
   private readonly sessionId: string;
 
@@ -173,13 +256,25 @@ export class ProctorSession {
     string,
     { resolve: () => void; reject: (err: Error) => void; timer: number }
   >();
+  private readonly pendingHostEvents: HostRawEvent[] = [];
   private captureSeq = 0;
   private destroyTimer = 0;
   private pipCleanup: (() => void) | null = null;
 
+  private screenStream: MediaStream | null = null;
+  private screenVideo: HTMLVideoElement | null = null;
+  private screenCanvas: HTMLCanvasElement | null = null;
+  private screenTimer = 0;
+  private screenDisplaySurface = 'unknown';
+  private screenCapturing = false;
+  private screenRequestInFlight = false;
+  private wasScreenCapturing = false;
+  private screenTrackEndedCleanup: (() => void) | null = null;
+
   private readonly listeners: { [K in keyof SessionEventMap]: Set<Listener<SessionEventMap[K]>> } = {
     ready: new Set(),
     permission: new Set(),
+    screen: new Set(),
     event: new Set(),
     error: new Set(),
     'token-expired': new Set(),
@@ -197,6 +292,7 @@ export class ProctorSession {
     }
     this.enclaveOrigin = enclaveOrigin;
     this.sessionId = sessionId;
+    this.screenOpts = normalizeScreenOptions(options.screenShare);
     this.opts = {
       enclaveUrl,
       jwt: options.jwt,
@@ -216,6 +312,7 @@ export class ProctorSession {
       draggable: options.draggable ?? true,
       // Default true keeps the existing one-call flow working unchanged.
       autoStartCapture: options.autoStartCapture ?? true,
+      collectDeviceInfo: options.collectDeviceInfo ?? true,
       mount: options.mount,
     };
   }
@@ -335,6 +432,13 @@ export class ProctorSession {
   pause(): void {
     if (this.stopped || this.paused || !this.iframe) return;
     this.paused = true;
+    // Pause screen frame capture without stopping the MediaStreamTrack: stopping
+    // getDisplayMedia tracks forces a fresh OS screen-picker prompt on resume().
+    this.wasScreenCapturing = Boolean(this.screenStream);
+    if (this.screenTimer) {
+      window.clearInterval(this.screenTimer);
+      this.screenTimer = 0;
+    }
     // Detach first: a tab.hidden or clipboard event fired between the postMessage
     // and the enclave handling it would still be recorded, and those types are
     // exactly the ones the integrity score penalises.
@@ -362,6 +466,178 @@ export class ProctorSession {
     this.attachHostHandlers();
     this.postToEnclave({ kind: 'pl:resume' });
     this.setPreviewVisible(true);
+    if (this.wasScreenCapturing && this.screenStream) {
+      const track = this.screenStream.getVideoTracks()[0];
+      if (track && track.readyState === 'live') {
+        this.startScreenTimer();
+      }
+    }
+    this.wasScreenCapturing = false;
+  }
+
+  /** True while a screen share stream is live. */
+  get isScreenSharing(): boolean {
+    const track = this.screenStream?.getVideoTracks()[0];
+    return Boolean(track && track.readyState === 'live');
+  }
+
+  /**
+   * Prompts the candidate to share their screen via `getDisplayMedia()`.
+   *
+   * MUST be called directly from a synchronous user click handler (never after
+   * async awaits like `await session.start()`) so browser transient user
+   * activation has not expired.
+   */
+  async requestScreenShare(): Promise<ScreenShareResult> {
+    if (this.stopped) {
+      return { granted: false, error: 'session already stopped' };
+    }
+    if (!this.iframe) {
+      return { granted: false, error: 'session not started' };
+    }
+    if (this.screenRequestInFlight) {
+      return { granted: false, error: 'screen share prompt already open' };
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+      const error = 'Screen sharing is not supported in this browser or context.';
+      this.forwardHostEvent('screen.denied', { error });
+      this.emit('screen', { state: 'denied', error });
+      return { granted: false, error };
+    }
+
+    // Stop any previous active share synchronously before opening a new picker
+    // so cancelling/rejecting never desyncs UI state from a live background stream.
+    this.stopScreenShare();
+
+    this.screenRequestInFlight = true;
+    try {
+      return await this.acquireScreenShare();
+    } finally {
+      this.screenRequestInFlight = false;
+    }
+  }
+
+  private async acquireScreenShare(): Promise<ScreenShareResult> {
+    let stream: MediaStream;
+    try {
+      // Call getDisplayMedia before any await so transient user activation stays valid.
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          displaySurface: 'monitor',
+          frameRate: { ideal: 1 },
+        },
+        audio: false,
+        selfBrowserSurface: 'exclude',
+        surfaceSwitching: 'exclude',
+        monitorTypeSurfaces: 'include',
+      } as DisplayMediaStreamOptions);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      this.forwardHostEvent('screen.denied', { error });
+      this.emit('screen', { state: 'denied', error });
+      return { granted: false, error };
+    }
+
+    if (this.stopped || this.destroyRequested) {
+      stream.getTracks().forEach((t) => t.stop());
+      return { granted: false, error: 'session stopped' };
+    }
+
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      stream.getTracks().forEach((t) => t.stop());
+      const error = 'No screen video track returned';
+      this.forwardHostEvent('screen.denied', { error });
+      this.emit('screen', { state: 'denied', error });
+      return { granted: false, error };
+    }
+
+    const settings = track.getSettings() as MediaTrackSettings & { displaySurface?: string };
+    const displaySurface = settings.displaySurface || 'unknown';
+
+    if (this.screenOpts.requireEntireScreen && displaySurface !== 'monitor') {
+      stream.getTracks().forEach((t) => t.stop());
+      const error = 'Please share your entire screen instead of a single window or tab.';
+      this.forwardHostEvent('screen.surface_rejected', { displaySurface });
+      this.emit('screen', { state: 'rejected', displaySurface, error });
+      return {
+        granted: false,
+        displaySurface,
+        rejectedReason: 'not-entire-screen',
+        error,
+      };
+    }
+
+    this.cleanupScreenCapture();
+
+    this.screenStream = stream;
+    this.screenDisplaySurface = displaySurface;
+
+    const onEnded = () => {
+      if (this.screenStream !== stream) return;
+      this.cleanupScreenCapture();
+      if (this.stopped) return;
+      this.forwardHostEvent('screen.stopped', {
+        reason: 'user_ended',
+        displaySurface,
+      });
+      this.emit('screen', { state: 'stopped', displaySurface });
+    };
+    track.addEventListener('ended', onEnded);
+    this.screenTrackEndedCleanup = () => track.removeEventListener('ended', onEnded);
+
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    this.screenVideo = video;
+    await video.play().catch(() => undefined);
+
+    if (this.stopped || this.destroyRequested || this.screenStream !== stream) {
+      this.cleanupScreenCapture();
+      return { granted: false, error: 'session stopped' };
+    }
+
+    if (this.paused) {
+      this.wasScreenCapturing = true;
+    } else {
+      this.startScreenTimer();
+      this.captureFirstScreenFrameWhenReady(stream);
+    }
+
+    const grantedData = {
+      displaySurface,
+      mode: this.screenOpts.mode,
+      ...(typeof settings.width === 'number' ? { width: settings.width } : {}),
+      ...(typeof settings.height === 'number' ? { height: settings.height } : {}),
+    };
+    this.forwardHostEvent('screen.granted', grantedData);
+    this.emit('screen', {
+      state: 'granted',
+      displaySurface,
+      width: settings.width,
+      height: settings.height,
+    });
+    return {
+      granted: true,
+      displaySurface,
+      width: settings.width,
+      height: settings.height,
+    };
+  }
+
+  /** Stops the active screen share stream if running. */
+  stopScreenShare(): void {
+    if (!this.screenStream) return;
+    const displaySurface = this.screenDisplaySurface;
+    this.cleanupScreenCapture();
+    if (!this.stopped) {
+      this.forwardHostEvent('screen.stopped', {
+        reason: 'host_stopped',
+        displaySurface,
+      });
+      this.emit('screen', { state: 'stopped', displaySurface });
+    }
   }
 
   /**
@@ -426,6 +702,7 @@ export class ProctorSession {
   private teardown(endSession: boolean): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.cleanupScreenCapture();
     // Settle any in-flight captureIdentity() now rather than leaving the caller
     // waiting on its 20s timeout for a session that is already shutting down.
     for (const [, pending] of this.pendingCaptures) {
@@ -433,6 +710,7 @@ export class ProctorSession {
       pending.reject(new Error('session stopped before the photo was stored'));
     }
     this.pendingCaptures.clear();
+    this.pendingHostEvents.length = 0;
     this.postToEnclave({ kind: 'pl:stop', endSession });
     this.detachHostHandlers();
   }
@@ -475,6 +753,7 @@ export class ProctorSession {
   }
 
   private finalizeDestroy(): void {
+    this.cleanupScreenCapture();
     if (this.destroyTimer) {
       window.clearTimeout(this.destroyTimer);
       this.destroyTimer = 0;
@@ -659,6 +938,17 @@ export class ProctorSession {
           version: PROTOCOL_VERSION,
           config: this.initConfig(),
         });
+        if (this.opts.collectDeviceInfo) {
+          void collectDeviceInfo().then((info) => {
+            if (!this.stopped) this.postToEnclave({ kind: 'pl:device-info', info });
+          });
+        }
+        if (this.pendingHostEvents.length) {
+          const queued = this.pendingHostEvents.splice(0, this.pendingHostEvents.length);
+          for (const event of queued) {
+            this.postToEnclave({ kind: 'pl:host-event', event });
+          }
+        }
         // Not while paused: pause() can land before the handshake completes (a
         // route change during enclave load), and attaching here would leave a
         // paused session forwarding tab/clipboard events. resume() attaches.
@@ -709,9 +999,125 @@ export class ProctorSession {
     };
   }
 
-  private postToEnclave(msg: HostToEnclave) {
+  private postToEnclave(msg: HostToEnclave, transfer?: Transferable[]) {
     if (!this.iframe?.contentWindow || !this.ready) return;
-    this.iframe.contentWindow.postMessage(msg, this.enclaveOrigin);
+    if (transfer?.length) {
+      this.iframe.contentWindow.postMessage(msg, this.enclaveOrigin, transfer);
+    } else {
+      this.iframe.contentWindow.postMessage(msg, this.enclaveOrigin);
+    }
+  }
+
+  private forwardHostEvent(type: HostRawEvent['type'], data?: Record<string, unknown>) {
+    const event: HostRawEvent = { type, ts: Date.now(), data };
+    if (!this.ready) {
+      this.pendingHostEvents.push(event);
+      return;
+    }
+    this.postToEnclave({ kind: 'pl:host-event', event });
+  }
+
+  private startScreenTimer() {
+    if (this.screenTimer || !this.screenStream) return;
+    this.screenTimer = window.setInterval(
+      () => void this.captureScreenFrame(),
+      this.screenOpts.intervalMs,
+    );
+  }
+
+  private captureFirstScreenFrameWhenReady(stream: MediaStream) {
+    const video = this.screenVideo;
+    if (!video) return;
+    let done = false;
+    const capture = () => {
+      if (done || this.screenStream !== stream || this.paused || this.stopped) return;
+      done = true;
+      void this.captureScreenFrame();
+    };
+    const poll = (tries: number) => {
+      if (done || this.screenStream !== stream || this.stopped) return;
+      if (this.ready && video.videoWidth > 0 && video.readyState >= 2) {
+        window.setTimeout(capture, 150);
+      } else if (tries > 0) {
+        window.setTimeout(() => poll(tries - 1), 100);
+      } else {
+        capture(); // give up waiting after ~3s and capture whatever we have
+      }
+    };
+    poll(30);
+  }
+
+  private async captureScreenFrame() {
+    if (
+      this.screenCapturing ||
+      !this.screenStream ||
+      !this.screenVideo ||
+      this.screenVideo.videoWidth === 0 ||
+      this.paused ||
+      this.stopped ||
+      !this.ready
+    ) {
+      return;
+    }
+    this.screenCapturing = true;
+    try {
+      const video = this.screenVideo;
+      const scale = Math.min(1, this.screenOpts.maxWidth / video.videoWidth);
+      const w = Math.max(1, Math.round(video.videoWidth * scale));
+      const h = Math.max(1, Math.round(video.videoHeight * scale));
+      if (!this.screenCanvas) {
+        this.screenCanvas = document.createElement('canvas');
+      }
+      this.screenCanvas.width = w;
+      this.screenCanvas.height = h;
+      const ctx = this.screenCanvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, w, h);
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        this.screenCanvas!.toBlob((b) => resolve(b), 'image/jpeg', this.screenOpts.quality),
+      );
+      if (!blob || this.paused || this.stopped || !this.ready) return;
+
+      const buffer = await blob.arrayBuffer();
+      if (this.paused || this.stopped || !this.ready) return;
+
+      this.postToEnclave(
+        {
+          kind: 'pl:screen-frame',
+          ts: Date.now(),
+          w,
+          h,
+          displaySurface: this.screenDisplaySurface,
+          buffer,
+        },
+        [buffer],
+      );
+    } finally {
+      this.screenCapturing = false;
+    }
+  }
+
+  private cleanupScreenCapture() {
+    if (this.screenTimer) {
+      window.clearInterval(this.screenTimer);
+      this.screenTimer = 0;
+    }
+    this.wasScreenCapturing = false;
+    if (this.screenTrackEndedCleanup) {
+      this.screenTrackEndedCleanup();
+      this.screenTrackEndedCleanup = null;
+    }
+    if (this.screenStream) {
+      this.screenStream.getTracks().forEach((t) => t.stop());
+      this.screenStream = null;
+    }
+    if (this.screenVideo) {
+      this.screenVideo.srcObject = null;
+      this.screenVideo = null;
+    }
+    this.screenCanvas = null;
+    this.screenDisplaySurface = 'unknown';
   }
 
   /**
@@ -722,7 +1128,7 @@ export class ProctorSession {
    */
   private attachHostHandlers() {
     const forward = (type: HostRawEvent['type'], data?: Record<string, unknown>) =>
-      this.postToEnclave({ kind: 'pl:host-event', event: { type, ts: Date.now(), data } });
+      this.forwardHostEvent(type, data);
 
     const add = (target: EventTarget, name: string, handler: EventListener) => {
       target.addEventListener(name, handler);
@@ -809,7 +1215,24 @@ export const ProctorLink = {
   createSession(options: CreateSessionOptions): ProctorSession {
     return new ProctorSession(options);
   },
+  /**
+   * Collects non-intrusive device, browser, display and peripheral info for
+   * pre-exam system checks without minting or starting a session.
+   */
+  async getDeviceInfo(): Promise<DeviceInfo> {
+    const info = await collectDeviceInfo();
+    const mediaDevices = await inspectMediaDevices();
+    return mediaDevices ? { ...info, mediaDevices } : info;
+  },
 };
 
-export type { ProctorEvent, ProctorEventType } from '../shared/protocol';
+export type {
+  DeviceInfo,
+  DeviceNetworkInfo,
+  DeviceScreenInfo,
+  MediaDeviceSummaryItem,
+  MediaDevicesSummary,
+  ProctorEvent,
+  ProctorEventType,
+} from '../shared/protocol';
 export default ProctorLink;

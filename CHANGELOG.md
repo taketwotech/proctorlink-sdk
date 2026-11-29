@@ -9,6 +9,14 @@ The enclave is version-matched to the loader, so every release pins its own
 `https://enclave.proctorlink.com/<version>/enclave.html`. Upgrading the package
 upgrades the enclave with it, and your `Content-Security-Policy` needs no change.
 
+## 1.1.0 (unreleased)
+
+### Added
+
+- **Opt-in screen sharing.** Added `screenShare` session option (`false` by default; `true` or `{ mode, intervalMs, requireEntireScreen, maxWidth, quality }`), `session.requestScreenShare()`, `session.stopScreenShare()`, `session.isScreenSharing`, `'screen'` session events, and sequenced `screen.granted`, `screen.denied`, `screen.surface_rejected`, `screen.stopped`, and `screen.frame.captured` events. Requires backend support for `kind: "screen"` frame ingestion before enabling in production.
+- **Device & environment telemetry.** Added `ProctorLink.getDeviceInfo()` for pre-exam system checks and automatic `device.info` event emission (`collectDeviceInfo: true` by default) capturing OS, browser, CPU/memory/touch hints, display dimensions, multi-monitor `isExtended` flag, timezone, locale, network profile, and post-permission camera/virtual-camera inventory.
+- **Protocol v5.** Bumped `PROTOCOL_VERSION` from `4` to `5` for `pl:device-info` and `pl:screen-frame`.
+
 ## 1.0.1 (unreleased)
 
 No change to the SDK's behaviour. Packaging and documentation only.

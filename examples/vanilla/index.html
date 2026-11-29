@@ -20,8 +20,10 @@
     </p>
 
     <p>
-      <button id="start">Start attempt</button>
-      <button id="finish" disabled>Finish attempt</button>
+      <button id="check-device" type="button">Check device</button>
+      <button id="start" type="button">Start attempt</button>
+      <button id="share-screen" type="button" disabled>Share screen</button>
+      <button id="finish" type="button" disabled>Finish attempt</button>
     </p>
     <p id="status"></p>
     <div id="log">waiting…</div>
@@ -56,13 +58,25 @@
 
       let session = null;
 
+      document.getElementById('check-device').addEventListener('click', async () => {
+        const info = await ProctorLink.getDeviceInfo();
+        log(
+          `device: ${info.os} ${info.osVersion || ''} · ${info.browser} ${info.browserVersion || ''} · ` +
+          `${info.screen.width}x${info.screen.height} · extended=${Boolean(info.screen.isExtended)}`,
+        );
+      });
+
       document.getElementById('start').addEventListener('click', async () => {
         document.getElementById('start').disabled = true;
         try {
           const { session_id, session_jwt } = await mint();
           log(`minted session ${session_id}`);
 
-          session = ProctorLink.createSession({ jwt: session_jwt, sessionId: session_id });
+          session = ProctorLink.createSession({
+            jwt: session_jwt,
+            sessionId: session_id,
+            screenShare: { mode: 'optional', intervalMs: 30000 },
+          });
 
           session.on('permission', ({ camera }) => {
             document.getElementById('status').className = camera === 'denied' ? 'denied' : '';
@@ -70,6 +84,10 @@
               camera === 'denied'
                 ? 'Camera denied. Block the attempt here.'
                 : 'Camera granted, recording.';
+          });
+
+          session.on('screen', ({ state, displaySurface, error }) => {
+            log(`screen: ${state}${displaySurface ? ` (${displaySurface})` : ''}${error ? ` - ${error}` : ''}`);
           });
 
           session.on('error', ({ message }) => log(`error: ${message}`));
@@ -86,6 +104,7 @@
           session.onEvent((e) => log(`${e.seq}  ${e.type}`));
 
           await session.start();
+          document.getElementById('share-screen').disabled = false;
           document.getElementById('finish').disabled = false;
           log('capture started');
         } catch (err) {
@@ -94,11 +113,22 @@
         }
       });
 
+      // Must be called directly inside a user click handler so browser transient
+      // activation is valid for getDisplayMedia().
+      document.getElementById('share-screen').addEventListener('click', async () => {
+        if (!session) return;
+        const result = await session.requestScreenShare();
+        if (!result.granted) {
+          log(`screen share not started: ${result.error || 'cancelled'}`);
+        }
+      });
+
       document.getElementById('finish').addEventListener('click', () => {
         // stop() ends the attempt server-side. It is not reversible: a later
         // mint would create a new session with its own report.
         session.stop();
         session.destroy();
+        document.getElementById('share-screen').disabled = true;
         document.getElementById('finish').disabled = true;
         log('attempt ended');
       });

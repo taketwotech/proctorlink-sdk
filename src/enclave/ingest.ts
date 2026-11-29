@@ -83,17 +83,16 @@ export class IngestClient {
     }
   }
 
-  /** Upload one keyframe to S3 via a presigned PUT. Returns the stored object key. */
   /**
    * @param kind 'identity' is the pre-exam reference photo every later frame is
-   * matched against; the server stores it separately and never analyses it as a
-   * target. Anything else is a normal exam keyframe.
+   * matched against; 'screen' is a periodic display-capture frame; 'frame' is
+   * a normal webcam keyframe.
    */
   async uploadFrame(
     seq: number,
     ts: number,
     blob: Blob,
-    kind: 'frame' | 'identity' = 'frame'
+    kind: 'frame' | 'identity' | 'screen' = 'frame'
   ): Promise<string | null> {
     const contentType = blob.type || 'image/jpeg';
     try {
