@@ -26,6 +26,8 @@ import {
 } from '../shared/protocol';
 import { collectDeviceInfo, inspectMediaDevices } from '../shared/device';
 
+declare const __SDK_VERSION__: string;
+
 /**
  * Where ProctorLink hosts the enclave. Customers can omit `enclaveUrl` and get
  * this automatically; override it only for self-hosting or a different region.
@@ -36,7 +38,7 @@ import { collectDeviceInfo, inspectMediaDevices } from '../shared/device';
  * Pinning makes that pairing structural rather than something a deploy has to
  * remember to keep in step.
  */
-export const DEFAULT_ENCLAVE_URL = `https://enclave.proctorlink.com/${SDK_VERSION}/enclave.html`;
+export const DEFAULT_ENCLAVE_URL = `https://enclave.proctorlink.com/${__SDK_VERSION__}/enclave.html`;
 
 /**
  * Where the enclave sends events and frames.
