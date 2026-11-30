@@ -23,6 +23,7 @@ import {
   type HostRawEvent,
   type HostToEnclave,
   type ProctorEvent,
+  type ScreenFrameTrigger,
 } from '../shared/protocol';
 import { collectDeviceInfo, inspectMediaDevices } from '../shared/device';
 
@@ -143,23 +144,40 @@ export interface CreateSessionOptions {
   collectDeviceInfo?: boolean;
 }
 
+export interface ScreenShareCaptureOnOptions {
+  /** Capture when the candidate leaves/hides the exam tab. Default true. */
+  tabHidden?: boolean;
+  /** Capture on window resize / split-screen snap. Default true. */
+  windowResize?: boolean;
+  /** Capture when the exam window loses focus (e.g. another app/monitor). Default true. */
+  windowBlur?: boolean;
+}
+
 export interface ScreenShareOptions {
   /**
    * Whether screen sharing is required or optional. When `screenShare: true`
    * is passed, this defaults to `'optional'`.
    */
   mode?: 'required' | 'optional';
-  /** Screen keyframe capture cadence in ms. Default 30000. */
+  /**
+   * Optional periodic screen keyframe cadence in ms. Disabled by default (`0` / omitted)
+   * so frames are only captured on triggered events (`tab.hidden`, `window.resized`,
+   * `window.blur`) unless a positive interval is configured.
+   */
   intervalMs?: number;
   /**
    * Reject window or browser-tab shares and require an entire monitor
-   * (`track.getSettings().displaySurface === 'monitor'`). Default false.
+   * (`track.getSettings().displaySurface === 'monitor'`). Default true.
    */
   requireEntireScreen?: boolean;
   /** Maximum captured frame width (height scales proportionally). Default 1280. */
   maxWidth?: number;
   /** JPEG compression quality (0..1). Default 0.65. */
   quality?: number;
+  /** Enable/configure mandatory event-triggered screen captures. Default true (all enabled). */
+  captureOn?: boolean | ScreenShareCaptureOnOptions;
+  /** Minimum ms between consecutive event-triggered screen captures. Default 2000. */
+  minEventCaptureIntervalMs?: number;
 }
 
 export type ScreenShareState = 'granted' | 'denied' | 'rejected' | 'stopped';
@@ -213,30 +231,80 @@ function decodeSessionIdFromJwt(jwt: string): string | undefined {
   }
 }
 
+interface ImageCaptureLike {
+  grabFrame(): Promise<ImageBitmap>;
+}
+
+type ImageCaptureCtor = new (track: MediaStreamTrack) => ImageCaptureLike;
+
+function createImageCapture(track: MediaStreamTrack): ImageCaptureLike | null {
+  const Ctor = (globalThis as unknown as { ImageCapture?: ImageCaptureCtor }).ImageCapture;
+  if (typeof Ctor !== 'function') return null;
+  try {
+    return new Ctor(track);
+  } catch {
+    return null;
+  }
+}
+
 interface NormalizedScreenOptions {
   mode: 'required' | 'optional';
   intervalMs: number;
   requireEntireScreen: boolean;
   maxWidth: number;
   quality: number;
+  captureOn: Required<ScreenShareCaptureOnOptions>;
+  minEventCaptureIntervalMs: number;
 }
+
+const DEFAULT_CAPTURE_ON: Required<ScreenShareCaptureOnOptions> = {
+  tabHidden: true,
+  windowResize: true,
+  windowBlur: true,
+};
 
 const DEFAULT_SCREEN_OPTIONS: NormalizedScreenOptions = {
   mode: 'optional',
-  intervalMs: 30000,
-  requireEntireScreen: false,
+  intervalMs: 0,
+  requireEntireScreen: true,
   maxWidth: 1280,
   quality: 0.65,
+  captureOn: { ...DEFAULT_CAPTURE_ON },
+  minEventCaptureIntervalMs: 2000,
 };
 
+function normalizeCaptureOn(
+  opt?: boolean | ScreenShareCaptureOnOptions,
+): Required<ScreenShareCaptureOnOptions> {
+  if (opt === false) {
+    return { tabHidden: false, windowResize: false, windowBlur: false };
+  }
+  if (!opt || opt === true) return { ...DEFAULT_CAPTURE_ON };
+  return {
+    tabHidden: opt.tabHidden ?? DEFAULT_CAPTURE_ON.tabHidden,
+    windowResize: opt.windowResize ?? DEFAULT_CAPTURE_ON.windowResize,
+    windowBlur: opt.windowBlur ?? DEFAULT_CAPTURE_ON.windowBlur,
+  };
+}
+
 function normalizeScreenOptions(opt?: boolean | ScreenShareOptions): NormalizedScreenOptions {
-  if (!opt || opt === true) return { ...DEFAULT_SCREEN_OPTIONS };
+  if (!opt || opt === true) {
+    return { ...DEFAULT_SCREEN_OPTIONS, captureOn: { ...DEFAULT_CAPTURE_ON } };
+  }
   return {
     mode: opt.mode ?? DEFAULT_SCREEN_OPTIONS.mode,
-    intervalMs: opt.intervalMs ?? DEFAULT_SCREEN_OPTIONS.intervalMs,
+    intervalMs:
+      typeof opt.intervalMs === 'number' && opt.intervalMs > 0
+        ? opt.intervalMs
+        : DEFAULT_SCREEN_OPTIONS.intervalMs,
     requireEntireScreen: opt.requireEntireScreen ?? DEFAULT_SCREEN_OPTIONS.requireEntireScreen,
     maxWidth: opt.maxWidth ?? DEFAULT_SCREEN_OPTIONS.maxWidth,
     quality: opt.quality ?? DEFAULT_SCREEN_OPTIONS.quality,
+    captureOn: normalizeCaptureOn(opt.captureOn),
+    minEventCaptureIntervalMs: Math.max(
+      0,
+      opt.minEventCaptureIntervalMs ?? DEFAULT_SCREEN_OPTIONS.minEventCaptureIntervalMs,
+    ),
   };
 }
 
@@ -264,6 +332,7 @@ export class ProctorSession {
   private pipCleanup: (() => void) | null = null;
 
   private screenStream: MediaStream | null = null;
+  private screenImageCapture: ImageCaptureLike | null = null;
   private screenVideo: HTMLVideoElement | null = null;
   private screenCanvas: HTMLCanvasElement | null = null;
   private screenTimer = 0;
@@ -272,6 +341,14 @@ export class ProctorSession {
   private screenRequestInFlight = false;
   private wasScreenCapturing = false;
   private screenTrackEndedCleanup: (() => void) | null = null;
+  private screenDelayTimer = 0;
+  private screenDelayTrigger: ScreenFrameTrigger | null = null;
+  private screenCooldownTimer = 0;
+  private screenBlurTimer = 0;
+  private lastEventScreenCaptureTs = 0;
+  private lastEventScreenCaptureTrigger: ScreenFrameTrigger | null = null;
+  private pendingEventScreenTrigger: ScreenFrameTrigger | null = null;
+  private pendingMandatoryTrigger: ScreenFrameTrigger | null = null;
 
   private readonly listeners: { [K in keyof SessionEventMap]: Set<Listener<SessionEventMap[K]>> } = {
     ready: new Set(),
@@ -436,7 +513,8 @@ export class ProctorSession {
     this.paused = true;
     // Pause screen frame capture without stopping the MediaStreamTrack: stopping
     // getDisplayMedia tracks forces a fresh OS screen-picker prompt on resume().
-    this.wasScreenCapturing = Boolean(this.screenStream);
+    this.wasScreenCapturing = Boolean(this.screenStream && this.screenOpts.intervalMs > 0);
+    this.clearEventScreenTimers();
     if (this.screenTimer) {
       window.clearInterval(this.screenTimer);
       this.screenTimer = 0;
@@ -526,7 +604,7 @@ export class ProctorSession {
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
           displaySurface: 'monitor',
-          frameRate: { ideal: 1 },
+          frameRate: { ideal: 5, max: 10 },
         },
         audio: false,
         selfBrowserSurface: 'exclude',
@@ -574,6 +652,7 @@ export class ProctorSession {
 
     this.screenStream = stream;
     this.screenDisplaySurface = displaySurface;
+    this.screenImageCapture = createImageCapture(track);
 
     const onEnded = () => {
       if (this.screenStream !== stream) return;
@@ -601,8 +680,8 @@ export class ProctorSession {
     }
 
     if (this.paused) {
-      this.wasScreenCapturing = true;
-    } else {
+      this.wasScreenCapturing = this.screenOpts.intervalMs > 0;
+    } else if (this.screenOpts.intervalMs > 0) {
       this.startScreenTimer();
       this.captureFirstScreenFrameWhenReady(stream);
     }
@@ -1020,9 +1099,9 @@ export class ProctorSession {
   }
 
   private startScreenTimer() {
-    if (this.screenTimer || !this.screenStream) return;
+    if (this.screenTimer || !this.screenStream || this.screenOpts.intervalMs <= 0) return;
     this.screenTimer = window.setInterval(
-      () => void this.captureScreenFrame(),
+      () => void this.captureScreenFrame('interval'),
       this.screenOpts.intervalMs,
     );
   }
@@ -1034,7 +1113,7 @@ export class ProctorSession {
     const capture = () => {
       if (done || this.screenStream !== stream || this.paused || this.stopped) return;
       done = true;
-      void this.captureScreenFrame();
+      void this.captureScreenFrame('initial');
     };
     const poll = (tries: number) => {
       if (done || this.screenStream !== stream || this.stopped) return;
@@ -1049,24 +1128,167 @@ export class ProctorSession {
     poll(30);
   }
 
-  private async captureScreenFrame() {
+  private clearBlurTimer() {
+    if (this.screenBlurTimer) {
+      window.clearTimeout(this.screenBlurTimer);
+      this.screenBlurTimer = 0;
+    }
+  }
+
+  private clearEventScreenTimers() {
+    this.clearBlurTimer();
+    if (this.screenDelayTimer) {
+      window.clearTimeout(this.screenDelayTimer);
+      this.screenDelayTimer = 0;
+    }
+    this.screenDelayTrigger = null;
+    if (this.screenCooldownTimer) {
+      window.clearTimeout(this.screenCooldownTimer);
+      this.screenCooldownTimer = 0;
+    }
+    this.pendingEventScreenTrigger = null;
+    this.pendingMandatoryTrigger = null;
+  }
+
+  private cancelPendingTrigger(trigger: ScreenFrameTrigger) {
+    if (trigger === 'window.blur') {
+      this.clearBlurTimer();
+    }
+    if (this.screenDelayTimer && this.screenDelayTrigger === trigger) {
+      window.clearTimeout(this.screenDelayTimer);
+      this.screenDelayTimer = 0;
+      this.screenDelayTrigger = null;
+    }
+    if (this.pendingEventScreenTrigger === trigger) {
+      if (this.screenCooldownTimer) {
+        window.clearTimeout(this.screenCooldownTimer);
+        this.screenCooldownTimer = 0;
+      }
+      this.pendingEventScreenTrigger = null;
+    }
+    if (this.pendingMandatoryTrigger === trigger) {
+      this.pendingMandatoryTrigger = null;
+    }
+  }
+
+  private scheduleEventScreenCapture(trigger: ScreenFrameTrigger, delayMs: number) {
+    if (this.paused || this.stopped || !this.ready || !this.isScreenSharing) return;
+    if (delayMs > 0) {
+      if (this.screenDelayTimer) window.clearTimeout(this.screenDelayTimer);
+      this.screenDelayTrigger = trigger;
+      this.screenDelayTimer = window.setTimeout(() => {
+        this.screenDelayTimer = 0;
+        this.screenDelayTrigger = null;
+        this.runOrThrottleEventScreenCapture(trigger);
+      }, delayMs);
+      return;
+    }
+    this.runOrThrottleEventScreenCapture(trigger);
+  }
+
+  private runOrThrottleEventScreenCapture(trigger: ScreenFrameTrigger) {
+    if (this.paused || this.stopped || !this.ready || !this.isScreenSharing) return;
+
+    // Never silently drop a mandatory capture because another capture is in flight.
+    if (this.screenCapturing) {
+      this.pendingMandatoryTrigger = trigger;
+      return;
+    }
+
+    const minInterval = this.screenOpts.minEventCaptureIntervalMs;
+    const elapsed = Date.now() - this.lastEventScreenCaptureTs;
+    // Throttle rapid bursts of the SAME trigger, but never stall a different trigger
+    // (e.g. window.resized -> window.blur in split-screen, or blur -> tab.hidden).
+    const shouldThrottle = this.lastEventScreenCaptureTrigger === trigger;
+    if (
+      shouldThrottle &&
+      minInterval > 0 &&
+      this.lastEventScreenCaptureTs > 0 &&
+      elapsed < minInterval
+    ) {
+      this.pendingEventScreenTrigger = trigger;
+      if (!this.screenCooldownTimer) {
+        this.screenCooldownTimer = window.setTimeout(() => {
+          this.screenCooldownTimer = 0;
+          const next = this.pendingEventScreenTrigger;
+          this.pendingEventScreenTrigger = null;
+          if (next) this.runOrThrottleEventScreenCapture(next);
+        }, minInterval - elapsed);
+      }
+      return;
+    }
+
+    if (this.screenCooldownTimer) {
+      window.clearTimeout(this.screenCooldownTimer);
+      this.screenCooldownTimer = 0;
+      this.pendingEventScreenTrigger = null;
+    }
+    this.lastEventScreenCaptureTs = Date.now();
+    this.lastEventScreenCaptureTrigger = trigger;
+    void this.captureScreenFrame(trigger);
+  }
+
+  private async grabScreenBitmap(): Promise<ImageBitmap | null> {
+    const ic = this.screenImageCapture;
+    if (!ic) return null;
+    let timer = 0;
+    let timedOut = false;
+    try {
+      return await Promise.race([
+        ic.grabFrame().then((bitmap) => {
+          if (timedOut) {
+            try {
+              bitmap.close();
+            } catch {
+              // ignore
+            }
+            return null;
+          }
+          return bitmap;
+        }),
+        new Promise<null>((resolve) => {
+          timer = window.setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+          }, 1000);
+        }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      if (timer) window.clearTimeout(timer);
+    }
+  }
+
+  private async captureScreenFrame(trigger: ScreenFrameTrigger = 'interval') {
     if (
       this.screenCapturing ||
       !this.screenStream ||
-      !this.screenVideo ||
-      this.screenVideo.videoWidth === 0 ||
       this.paused ||
       this.stopped ||
       !this.ready
     ) {
       return;
     }
+    const track = this.screenStream.getVideoTracks()[0];
+    if (!track || track.readyState !== 'live') return;
+
     this.screenCapturing = true;
+    let bitmap: ImageBitmap | null = null;
     try {
+      // Prefer ImageCapture.grabFrame() so backgrounded tabs still read live desktop
+      // track frames instead of frozen HTMLVideoElement compositor output.
+      bitmap = await this.grabScreenBitmap();
       const video = this.screenVideo;
-      const scale = Math.min(1, this.screenOpts.maxWidth / video.videoWidth);
-      const w = Math.max(1, Math.round(video.videoWidth * scale));
-      const h = Math.max(1, Math.round(video.videoHeight * scale));
+      const srcW = bitmap ? bitmap.width : (video?.videoWidth ?? 0);
+      const srcH = bitmap ? bitmap.height : (video?.videoHeight ?? 0);
+      if (srcW === 0 || srcH === 0 || this.paused || this.stopped || !this.ready) {
+        return;
+      }
+
+      const scale = Math.min(1, this.screenOpts.maxWidth / srcW);
+      const w = Math.max(1, Math.round(srcW * scale));
+      const h = Math.max(1, Math.round(srcH * scale));
       if (!this.screenCanvas) {
         this.screenCanvas = document.createElement('canvas');
       }
@@ -1074,7 +1296,16 @@ export class ProctorSession {
       this.screenCanvas.height = h;
       const ctx = this.screenCanvas.getContext('2d');
       if (!ctx) return;
-      ctx.drawImage(video, 0, 0, w, h);
+
+      if (bitmap) {
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        bitmap.close();
+        bitmap = null;
+      } else if (video && video.videoWidth > 0) {
+        ctx.drawImage(video, 0, 0, w, h);
+      } else {
+        return;
+      }
 
       const blob = await new Promise<Blob | null>((resolve) =>
         this.screenCanvas!.toBlob((b) => resolve(b), 'image/jpeg', this.screenOpts.quality),
@@ -1091,16 +1322,33 @@ export class ProctorSession {
           w,
           h,
           displaySurface: this.screenDisplaySurface,
+          trigger,
           buffer,
         },
         [buffer],
       );
     } finally {
+      if (bitmap) {
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
       this.screenCapturing = false;
+      const queued = this.pendingMandatoryTrigger;
+      this.pendingMandatoryTrigger = null;
+      if (queued) {
+        this.runOrThrottleEventScreenCapture(queued);
+      }
     }
   }
 
   private cleanupScreenCapture() {
+    this.clearEventScreenTimers();
+    this.lastEventScreenCaptureTs = 0;
+    this.lastEventScreenCaptureTrigger = null;
+    this.screenImageCapture = null;
     if (this.screenTimer) {
       window.clearInterval(this.screenTimer);
       this.screenTimer = 0;
@@ -1180,6 +1428,7 @@ export class ProctorSession {
     add(window, 'resize', () => {
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
+        if (this.paused || this.stopped) return;
         const w = window.innerWidth;
         const h = window.innerHeight;
         // A resize away and back inside the debounce window nets to nothing, and
@@ -1188,7 +1437,49 @@ export class ProctorSession {
         lastW = w;
         lastH = h;
         forward('window.resized', { w, h });
+        if (this.screenOpts.captureOn.windowResize) {
+          this.scheduleEventScreenCapture('window.resized', 0);
+        }
       }, 400);
+    });
+
+    // Screen-capture-only listener: tab.hidden/tab.visible events are emitted
+    // exclusively by the enclave to avoid duplicating integrity flags.
+    add(document, 'visibilitychange', () => {
+      if (!this.screenOpts.captureOn.tabHidden) return;
+      if (!document.hidden) {
+        this.cancelPendingTrigger('tab.hidden');
+        return;
+      }
+      this.clearBlurTimer();
+      this.scheduleEventScreenCapture('tab.hidden', 350);
+    });
+
+    // Clear any pending window.blur timer or queued blur capture if focus returns.
+    add(window, 'focus', () => {
+      this.cancelPendingTrigger('window.blur');
+    });
+
+    // Catch split-screen / dual-monitor focus switches and external app launches
+    // where the exam tab stays visible (document.hidden stays false).
+    // Wait 600ms so newly opened apps/overlays finish painting before grabFrame().
+    add(window, 'blur', () => {
+      if (!this.screenOpts.captureOn.windowBlur) return;
+      if (this.screenRequestInFlight || document.hidden || this.paused || this.stopped) return;
+      this.clearBlurTimer();
+      this.screenBlurTimer = window.setTimeout(() => {
+        this.screenBlurTimer = 0;
+        if (
+          this.paused ||
+          this.stopped ||
+          this.screenRequestInFlight ||
+          document.hidden ||
+          document.activeElement === this.iframe
+        ) {
+          return;
+        }
+        this.runOrThrottleEventScreenCapture('window.blur');
+      }, 600);
     });
   }
 
@@ -1236,5 +1527,6 @@ export type {
   MediaDevicesSummary,
   ProctorEvent,
   ProctorEventType,
+  ScreenFrameTrigger,
 } from '../shared/protocol';
 export default ProctorLink;

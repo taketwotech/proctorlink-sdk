@@ -17,9 +17,10 @@
  * pl:update-token / pl:identity-captured / pl:auth-expired (shipped in 0.1.3,
  * without a bump — which is how a 0.1.2 enclave came to be silently dropping
  * them in production). 3/4 = pause/resume & endSession. 5 = added
- * pl:device-info, pl:screen-frame, device.info, screen.* events.
+ * pl:device-info, pl:screen-frame, device.info, screen.* events. 6 = added
+ * trigger metadata on pl:screen-frame.
  */
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 /**
  * Injected at build time from package.json, so there is exactly one place a
@@ -177,6 +178,13 @@ export type HostEventType = Extract<
   | 'screen.stopped'
 >;
 
+export type ScreenFrameTrigger =
+  | 'initial'
+  | 'interval'
+  | 'tab.hidden'
+  | 'window.resized'
+  | 'window.blur';
+
 /** A raw, unsequenced signal detected in the host page and forwarded down for uploading. */
 export interface HostRawEvent {
   type: HostEventType;
@@ -203,6 +211,7 @@ export type HostToEnclave =
       w: number;
       h: number;
       displaySurface: string;
+      trigger?: ScreenFrameTrigger;
       buffer: ArrayBuffer;
     }
   | { kind: 'pl:pause' }

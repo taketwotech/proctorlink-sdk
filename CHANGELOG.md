@@ -13,9 +13,9 @@ upgrades the enclave with it, and your `Content-Security-Policy` needs no change
 
 ### Added
 
-- **Opt-in screen sharing.** Added `screenShare` session option (`false` by default; `true` or `{ mode, intervalMs, requireEntireScreen, maxWidth, quality }`), `session.requestScreenShare()`, `session.stopScreenShare()`, `session.isScreenSharing`, `'screen'` session events, and sequenced `screen.granted`, `screen.denied`, `screen.surface_rejected`, `screen.stopped`, and `screen.frame.captured` events. Requires backend support for `kind: "screen"` frame ingestion before enabling in production.
+- **Opt-in screen sharing.** Added `screenShare` session option (`false` by default; `true` or `{ mode, intervalMs, requireEntireScreen, maxWidth, quality, captureOn, minEventCaptureIntervalMs }`), `session.requestScreenShare()`, `session.stopScreenShare()`, `session.isScreenSharing`, `'screen'` session events, default event-triggered capture on tab leave (`tab.hidden`), window resize / split-screen (`window.resized`), and window focus loss (`window.blur`) with optional periodic `intervalMs` snapshots (disabled by default), and sequenced `screen.granted`, `screen.denied`, `screen.surface_rejected`, `screen.stopped`, and `screen.frame.captured` events. Requires backend support for `kind: "screen"` frame ingestion before enabling in production.
 - **Device & environment telemetry.** Added `ProctorLink.getDeviceInfo()` for pre-exam system checks and automatic `device.info` event emission (`collectDeviceInfo: true` by default) capturing OS, browser, CPU/memory/touch hints, display dimensions, multi-monitor `isExtended` flag, timezone, locale, network profile, and post-permission camera/virtual-camera inventory.
-- **Protocol v5.** Bumped `PROTOCOL_VERSION` from `4` to `5` for `pl:device-info` and `pl:screen-frame`.
+- **Protocol v6.** Bumped `PROTOCOL_VERSION` from `4` to `6` for `pl:device-info` and `pl:screen-frame` (including `trigger` metadata).
 
 ## 1.0.1 (unreleased)
 

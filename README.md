@@ -114,7 +114,7 @@ file with a 70-line mint server, and a React hook with the lifecycle handled.
 | `heartbeatIntervalMs` | `15000`    | Liveness cadence. Lowering it does not improve detection (gap size is decided server-side) and multiplies uploaded telemetry. |
 | `autoStartCapture` | `true`        | Record keyframes as soon as the camera is granted. Set `false` for a pre-exam photo step, then call `beginCapture()`. |
 | `captureAudio` | `false`           | Also capture the microphone. |
-| `screenShare`  | `false`           | Opt-in periodic screen sharing (`true` uses `{ mode: 'optional' }`, or pass `{ mode, intervalMs, requireEntireScreen, maxWidth, quality }`). Trigger with `requestScreenShare()` from a click handler. |
+| `screenShare`  | `false`           | Opt-in screen sharing (`true` uses `{ mode: 'optional' }`, or pass `{ mode, intervalMs, requireEntireScreen, maxWidth, quality, captureOn, minEventCaptureIntervalMs }`). Trigger with `requestScreenShare()` from a click handler. |
 | `collectDeviceInfo` | `true`       | Collect non-intrusive device, browser, display and media telemetry (`device.info` event). |
 | `ingestBaseUrl` | `https://api.proctorlink.com` | Where proctoring data is sent. Defaults to production — see below. |
 | `mount`       | floating pip       | Custom container element for the camera preview. |
@@ -171,7 +171,7 @@ console.log(device.os, device.browser, device.screen.isExtended);
 
 During an active session, `device.info` is emitted automatically once host telemetry arrives — and re-emitted with populated `mediaDevices` labels after `camera.granted` unlocks device labels — unless `collectDeviceInfo: false` is set.
 
-To enable periodic screen capture, opt in via `screenShare` and call `requestScreenShare()` **directly inside a user click handler** (browser security expires transient activation across async calls like `await session.start()`):
+To enable screen sharing, opt in via `screenShare` and call `requestScreenShare()` **directly inside a user click handler** (browser security expires transient activation across async calls like `await session.start()`):
 
 ```ts
 const session = ProctorLink.createSession({
@@ -179,8 +179,8 @@ const session = ProctorLink.createSession({
   sessionId,
   screenShare: {
     mode: 'required',
-    requireEntireScreen: true, // rejects single-tab or single-window shares
-    intervalMs: 30000,
+    // requireEntireScreen: true, // default: rejects single-tab or single-window shares
+    // intervalMs: 30000,         // optional: enable periodic snapshots in addition to triggered events
   },
 });
 
@@ -197,6 +197,8 @@ shareButton.addEventListener('click', async () => {
   if (!result.granted) { /* show error / retry */ }
 });
 ```
+
+By default (`requireEntireScreen: true`, `captureOn: true`, `intervalMs` omitted), screen sharing requires an entire monitor (pass `requireEntireScreen: false` to allow single-tab/window shares) and captures frames **only when triggered** — whenever the candidate leaves the tab (`tab.hidden`), resizes/splits the window (`window.resized`), or switches focus to another window (`window.blur`), throttled by `minEventCaptureIntervalMs` (default `2000` ms) and tagged with `data.trigger` on `screen.frame.captured`. Pass a positive `intervalMs` (such as `30000`) if you also want an initial frame and periodic interval snapshots.
 
 ### An identity photo before the exam starts
 
