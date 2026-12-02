@@ -287,8 +287,14 @@ export async function inspectMediaDevices(): Promise<MediaDevicesSummary | undef
       else audioInputs.push(item);
     }
 
-    const virtualCameraSuspected = videoInputs.some((v) => VIRTUAL_CAM_PATTERN.test(v.label));
-    return { videoInputs, audioInputs, virtualCameraSuspected };
+    const hasReadableVideoLabel = videoInputs.some((v) => v.label.length > 0);
+    return {
+      videoInputs,
+      audioInputs,
+      ...(hasReadableVideoLabel
+        ? { virtualCameraSuspected: videoInputs.some((v) => VIRTUAL_CAM_PATTERN.test(v.label)) }
+        : {}),
+    };
   } catch {
     return undefined;
   }

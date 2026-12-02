@@ -102,7 +102,8 @@ export interface MediaDeviceSummaryItem {
 export interface MediaDevicesSummary {
   videoInputs: MediaDeviceSummaryItem[];
   audioInputs: MediaDeviceSummaryItem[];
-  virtualCameraSuspected: boolean;
+  /** Present only when at least one video input label is readable (after camera permission). */
+  virtualCameraSuspected?: boolean;
 }
 
 export interface DeviceInfo {
@@ -212,6 +213,7 @@ export type HostToEnclave =
       h: number;
       displaySurface: string;
       trigger?: ScreenFrameTrigger;
+      source?: 'bitmap' | 'video';
       buffer: ArrayBuffer;
     }
   | { kind: 'pl:pause' }

@@ -205,6 +205,7 @@ class Enclave {
         bytes: blob.size,
         displaySurface: msg.displaySurface,
         ...(msg.trigger ? { trigger: msg.trigger } : {}),
+        ...(msg.source ? { source: msg.source } : {}),
       },
     });
   }

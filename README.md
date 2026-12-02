@@ -178,8 +178,8 @@ const session = ProctorLink.createSession({
   jwt: sessionJwt,
   sessionId,
   screenShare: {
-    mode: 'required',
-    // requireEntireScreen: true, // default: rejects single-tab or single-window shares
+    mode: 'required',          // reporting metadata on screen.granted; enforce below in your UI
+    // requireEntireScreen: true, // default: rejects single-tab/window shares when browser reports displaySurface
     // intervalMs: 30000,         // optional: enable periodic snapshots in addition to triggered events
   },
 });
@@ -198,7 +198,7 @@ shareButton.addEventListener('click', async () => {
 });
 ```
 
-By default (`requireEntireScreen: true`, `captureOn: true`, `intervalMs` omitted), screen sharing requires an entire monitor (pass `requireEntireScreen: false` to allow single-tab/window shares) and captures frames **only when triggered** — whenever the candidate leaves the tab (`tab.hidden`), resizes/splits the window (`window.resized`), or switches focus to another window (`window.blur`), throttled by `minEventCaptureIntervalMs` (default `2000` ms) and tagged with `data.trigger` on `screen.frame.captured`. Pass a positive `intervalMs` (such as `30000`) if you also want an initial frame and periodic interval snapshots.
+By default (`requireEntireScreen: true`, `captureOn: true`, `intervalMs` omitted), screen sharing requires an entire monitor when the browser reports `displaySurface` (browsers like Firefox/Safari that omit it are accepted with `surfaceVerified: false`; pass `requireEntireScreen: false` to allow single-tab/window shares) and captures frames **only when triggered** — whenever the candidate leaves the tab (`tab.hidden`), resizes/splits the window (`window.resized`), or switches focus to another window (`window.blur`), throttled by `minEventCaptureIntervalMs` (default `2000` ms) and tagged with `data.trigger` and `data.source` on `screen.frame.captured`. Pass a positive `intervalMs` (such as `30000`) if you also want an initial frame and periodic interval snapshots.
 
 ### An identity photo before the exam starts
 
