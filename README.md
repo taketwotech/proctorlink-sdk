@@ -114,6 +114,8 @@ file with a 70-line mint server, and a React hook with the lifecycle handled.
 | `heartbeatIntervalMs` | `15000`    | Liveness cadence. Lowering it does not improve detection (gap size is decided server-side) and multiplies uploaded telemetry. |
 | `autoStartCapture` | `true`        | Record keyframes as soon as the camera is granted. Set `false` for a pre-exam photo step, then call `beginCapture()`. |
 | `captureAudio` | `false`           | Also capture the microphone. |
+| `screenShare`  | `false`           | Opt-in screen sharing (`true` uses `{ mode: 'optional' }`, or pass `{ mode, intervalMs, requireEntireScreen, maxWidth, quality, captureOn, minEventCaptureIntervalMs }`). Trigger with `requestScreenShare()` from a click handler. |
+| `collectDeviceInfo` | `true`       | Collect non-intrusive device, browser, display and media telemetry (`device.info` event). |
 | `ingestBaseUrl` | `https://api.proctorlink.com` | Where proctoring data is sent. Defaults to production — see below. |
 | `mount`       | floating pip       | Custom container element for the camera preview. |
 
@@ -144,8 +146,11 @@ minting on production and ingesting on staging fails every call with `401`.
 | Method | Description |
 |--------|-------------|
 | `start(): Promise<void>` | Mount the enclave, request the camera, begin capture. Resolves when ready. |
-| `on(type, cb): () => void` | Subscribe to `'ready'`, `'permission'`, `'event'`, `'error'` or `'token-expired'`. Returns an unsubscribe function. |
+| `on(type, cb): () => void` | Subscribe to `'ready'`, `'permission'`, `'screen'`, `'event'`, `'error'` or `'token-expired'`. Returns an unsubscribe function. |
 | `onEvent(cb): () => void` | Shorthand for `on('event', …)`. |
+| `requestScreenShare(): Promise<ScreenShareResult>` | Prompt the candidate to share their screen via `getDisplayMedia()`. **Must be called directly from a user click handler.** |
+| `stopScreenShare(): void` | Stop the active screen-share stream. |
+| `isScreenSharing: boolean` | Whether a live screen-share stream is currently active. |
 | `captureIdentity(): Promise<void>` | Take the identity photo now. Resolves when it is stored; safe to call again for a retake. The image goes straight to ProctorLink and never passes through your page. |
 | `beginCapture(): void` | Start recording exam keyframes. Only needed with `autoStartCapture: false`; a no-op otherwise. |
 | `updateToken(jwt): void` | Supply a freshly minted token for the **same** session after `'token-expired'`. See below. |
@@ -154,6 +159,49 @@ minting on production and ingesting on staging fails every call with `401`.
 | `isPaused: boolean` | Whether the session is currently paused. |
 | `stop(): void` | End capture and flush pending data. **Ends the attempt server-side — not reversible.** |
 | `destroy(opts?): void` | Tear down camera, preview and iframe. **Ends the attempt by default.** `destroy({ endSession: false })` keeps it `active` so you can resume later. |
+
+### Pre-exam device check & screen sharing (opt-in)
+
+You can inspect the candidate's device, OS, browser, multi-monitor flag (`screen.isExtended`), and enumerated media devices before minting a session (browsers reveal full camera labels and virtual-camera detection only after camera permission is granted in the enclave):
+
+```ts
+const device = await ProctorLink.getDeviceInfo();
+console.log(device.os, device.browser, device.screen.isExtended);
+```
+
+During an active session, `device.info` is emitted automatically once host telemetry arrives — and re-emitted with populated `mediaDevices` labels after `camera.granted` unlocks device labels — unless `collectDeviceInfo: false` is set.
+
+To enable screen sharing, opt in via `screenShare` and call `requestScreenShare()` **directly inside a user click handler** (browser security expires transient activation across async calls like `await session.start()`):
+
+```ts
+const session = ProctorLink.createSession({
+  jwt: sessionJwt,
+  sessionId,
+  screenShare: {
+    mode: 'required',          // reporting metadata on screen.granted; enforce below in your UI
+    // requireEntireScreen: true, // default: rejects single-tab/window shares when browser reports displaySurface
+    // intervalMs: 30000,         // optional: enable periodic snapshots in addition to triggered events
+  },
+});
+
+session.on('screen', ({ state, displaySurface, error }) => {
+  if (state === 'stopped' || state === 'rejected') {
+    // Pause exam or prompt candidate to re-share their entire screen
+  }
+});
+
+await session.start();
+
+shareButton.addEventListener('click', async () => {
+  const result = await session.requestScreenShare();
+  if (!result.granted) { /* show error / retry */ }
+  if (result.surfaceVerified === false) {
+    // Firefox/Safari omit displaySurface; entire-screen selection could not be verified
+  }
+});
+```
+
+By default (`requireEntireScreen: true`, `captureOn: true`, `intervalMs` omitted), screen sharing requires an entire monitor when the browser reports `displaySurface` (browsers like Firefox/Safari that omit it are accepted with `surfaceVerified: false`; pass `requireEntireScreen: false` to allow single-tab/window shares) and captures frames **only when triggered** — whenever the candidate leaves the tab (`tab.hidden`), resizes/splits the window (`window.resized`), or switches focus to another window (`window.blur`), throttled by `minEventCaptureIntervalMs` (default `2000` ms) and tagged with `data.trigger` and `data.source` on `screen.frame.captured`. Pass a positive `intervalMs` (such as `30000`) if you also want an initial frame and periodic interval snapshots.
 
 ### An identity photo before the exam starts
 
@@ -270,6 +318,8 @@ interface ProctorEvent {
 
 - **Lifecycle & media** — `session.started`, `session.stopped`, `session.paused`, `session.resumed`, `camera.granted`,
   `camera.denied`, `frame.captured`, `heartbeat`
+- **Device & screen capture** — `device.info`, `screen.granted`, `screen.denied`,
+  `screen.surface_rejected`, `screen.stopped`, `screen.frame.captured`
 - **Integrity signals** — `tab.hidden`, `tab.visible`, `fullscreen.entered`,
   `fullscreen.exited`, `window.resized`, `clipboard.copy`, `clipboard.cut`,
   `clipboard.paste`, `context.menu` (right-click), `device.changed` (e.g. camera
@@ -294,6 +344,11 @@ event.
   services. The SDK loads
   `https://enclave.proctorlink.com/<sdk-version>/enclave.html`, so the version
   lives in the path and your policy needs no change when you upgrade.
+- If your server sends a `Permissions-Policy` header and you use `screenShare`, allow `display-capture` for your host page (`self`):
+
+  ```
+  Permissions-Policy: camera=(self "https://enclave.proctorlink.com"), display-capture=(self)
+  ```
 
 ## How it works
 

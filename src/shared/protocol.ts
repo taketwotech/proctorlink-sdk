@@ -16,9 +16,11 @@
  * History: 1 = initial. 2 = added pl:capture-identity / pl:begin-capture /
  * pl:update-token / pl:identity-captured / pl:auth-expired (shipped in 0.1.3,
  * without a bump — which is how a 0.1.2 enclave came to be silently dropping
- * them in production).
+ * them in production). 3/4 = pause/resume & endSession. 5 = added
+ * pl:device-info, pl:screen-frame, device.info, screen.* events. 6 = added
+ * trigger metadata on pl:screen-frame.
  */
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 6;
 
 /**
  * Injected at build time from package.json, so there is exactly one place a
@@ -61,10 +63,73 @@ export type ProctorEventType =
   | 'context.menu'         // right-click
   | 'device.changed'       // a media device was added/removed mid-exam (e.g. camera unplugged)
   | 'page.unload'          // candidate is navigating away / closing the tab
+  // device / environment
+  | 'device.info'          // browser, OS, hardware, display and media summary
+  // screen capture
+  | 'screen.granted'
+  | 'screen.denied'
+  | 'screen.surface_rejected'
+  | 'screen.stopped'
+  | 'screen.frame.captured'
+  | 'screen.capture_skipped'
   // reserved for on-device / server-side vision (not emitted by the MVP detector)
   | 'face.absent'
   | 'face.multiple'
   | 'error';
+
+export interface DeviceScreenInfo {
+  width: number;
+  height: number;
+  availWidth: number;
+  availHeight: number;
+  dpr: number;
+  /** True in Chromium when an external/secondary display is attached. */
+  isExtended?: boolean;
+}
+
+export interface DeviceNetworkInfo {
+  effectiveType?: string;
+  downlink?: number;
+  rtt?: number;
+  saveData?: boolean;
+}
+
+export interface MediaDeviceSummaryItem {
+  kind: 'videoinput' | 'audioinput';
+  label: string;
+  groupIdHash?: string;
+}
+
+export interface MediaDevicesSummary {
+  videoInputs: MediaDeviceSummaryItem[];
+  audioInputs: MediaDeviceSummaryItem[];
+  /** Present only when at least one video input label is readable (after camera permission). */
+  virtualCameraSuspected?: boolean;
+}
+
+export interface DeviceInfo {
+  os: string;
+  osVersion?: string;
+  architecture?: string;
+  deviceModel?: string;
+  browser: string;
+  browserVersion?: string;
+  isMobile: boolean;
+  platform?: string;
+  userAgent: string;
+  cores?: number;
+  memoryGb?: number;
+  touchPoints: number;
+  screen: DeviceScreenInfo;
+  viewport: { width: number; height: number };
+  timezone?: string;
+  language: string;
+  languages: string[];
+  network?: DeviceNetworkInfo;
+  mediaDevices?: MediaDevicesSummary;
+  /** Lightweight session-scoped environment signature to detect cross-device handoff on rejoin. */
+  signature: string;
+}
 
 /** A fully-formed, sequenced event. The enclave is the only producer of these. */
 export interface ProctorEvent {
@@ -99,9 +164,33 @@ export interface EnclaveInitConfig {
   autoStartCapture: boolean;
 }
 
+export type HostEventType = Extract<
+  ProctorEventType,
+  | 'fullscreen.entered'
+  | 'fullscreen.exited'
+  | 'window.resized'
+  | 'clipboard.copy'
+  | 'clipboard.cut'
+  | 'clipboard.paste'
+  | 'context.menu'
+  | 'page.unload'
+  | 'screen.granted'
+  | 'screen.denied'
+  | 'screen.surface_rejected'
+  | 'screen.stopped'
+  | 'screen.capture_skipped'
+>;
+
+export type ScreenFrameTrigger =
+  | 'initial'
+  | 'interval'
+  | 'tab.hidden'
+  | 'window.resized'
+  | 'window.blur';
+
 /** A raw, unsequenced signal detected in the host page and forwarded down for uploading. */
 export interface HostRawEvent {
-  type: ProctorEventType;
+  type: HostEventType;
   ts: number;
   data?: Record<string, unknown>;
 }
@@ -116,6 +205,19 @@ export type HostToEnclave =
   | { kind: 'pl:begin-capture' }
   /** Replace the session token the enclave authenticates ingest with. */
   | { kind: 'pl:update-token'; jwt: string }
+  /** Host-collected device/environment snapshot for sequencing into `device.info`. */
+  | { kind: 'pl:device-info'; info: DeviceInfo }
+  /** Compressed JPEG screen keyframe transferred from the host loader for upload. */
+  | {
+      kind: 'pl:screen-frame';
+      ts: number;
+      w: number;
+      h: number;
+      displaySurface: string;
+      trigger?: ScreenFrameTrigger;
+      source?: 'bitmap' | 'video';
+      buffer: ArrayBuffer;
+    }
   | { kind: 'pl:pause' }
   | { kind: 'pl:resume' }
   /**
@@ -150,6 +252,8 @@ export const MSG = {
   CAPTURE_IDENTITY: 'pl:capture-identity',
   BEGIN_CAPTURE: 'pl:begin-capture',
   UPDATE_TOKEN: 'pl:update-token',
+  DEVICE_INFO: 'pl:device-info',
+  SCREEN_FRAME: 'pl:screen-frame',
   PAUSE: 'pl:pause',
   RESUME: 'pl:resume',
   AUTH_EXPIRED: 'pl:auth-expired',
