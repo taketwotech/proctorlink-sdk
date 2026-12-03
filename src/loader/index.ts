@@ -368,6 +368,7 @@ export class ProctorSession {
   private lastEventScreenCaptureTrigger: ScreenFrameTrigger | null = null;
   private pendingEventScreenTrigger: ScreenFrameTrigger | null = null;
   private readonly pendingMandatoryQueue: ScreenFrameTrigger[] = [];
+  private readonly screenSkipReasonsReported = new Set<string>();
 
   private readonly listeners: { [K in keyof SessionEventMap]: Set<Listener<SessionEventMap[K]>> } = {
     ready: new Set(),
@@ -1258,8 +1259,6 @@ export class ProctorSession {
       this.screenCooldownTimer = 0;
       this.pendingEventScreenTrigger = null;
     }
-    this.lastEventScreenCaptureTs = Date.now();
-    this.lastEventScreenCaptureTrigger = trigger;
     void this.captureScreenFrame(trigger);
   }
 
@@ -1317,8 +1316,22 @@ export class ProctorSession {
       bitmap = await this.grabScreenBitmap();
       if (!bitmap && document.hidden) {
         // Drawing from a detached <video> while the tab is hidden produces a
-        // frozen exam-window frame; skip rather than upload stale evidence.
+        // frozen exam-window frame; skip rather than upload stale evidence, and
+        // emit a one-time diagnostic per reason so reports show degraded coverage.
+        const reason = this.screenImageCapture ? 'grab_frame_failed' : 'image_capture_unsupported';
+        if (!this.screenSkipReasonsReported.has(reason)) {
+          this.screenSkipReasonsReported.add(reason);
+          this.forwardHostEvent('screen.capture_skipped', {
+            reason,
+            trigger,
+            displaySurface: this.screenDisplaySurface,
+          });
+        }
         return;
+      }
+      if (trigger !== 'interval' && trigger !== 'initial') {
+        this.lastEventScreenCaptureTs = Date.now();
+        this.lastEventScreenCaptureTrigger = trigger;
       }
       const source: 'bitmap' | 'video' = bitmap ? 'bitmap' : 'video';
       const video = this.screenVideo;

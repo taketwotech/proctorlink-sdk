@@ -109,7 +109,9 @@ class Enclave {
         }
         this.emit('device.changed', 'enclave', {
           cameras: summary.videoInputs.length,
-          virtualCameraSuspected: summary.virtualCameraSuspected,
+          ...(summary.virtualCameraSuspected !== undefined
+            ? { virtualCameraSuspected: summary.virtualCameraSuspected }
+            : {}),
           videoInputs: summary.videoInputs,
         });
       });

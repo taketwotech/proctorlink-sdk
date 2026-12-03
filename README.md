@@ -195,6 +195,9 @@ await session.start();
 shareButton.addEventListener('click', async () => {
   const result = await session.requestScreenShare();
   if (!result.granted) { /* show error / retry */ }
+  if (result.surfaceVerified === false) {
+    // Firefox/Safari omit displaySurface; entire-screen selection could not be verified
+  }
 });
 ```
 

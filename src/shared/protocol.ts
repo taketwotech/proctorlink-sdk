@@ -71,6 +71,7 @@ export type ProctorEventType =
   | 'screen.surface_rejected'
   | 'screen.stopped'
   | 'screen.frame.captured'
+  | 'screen.capture_skipped'
   // reserved for on-device / server-side vision (not emitted by the MVP detector)
   | 'face.absent'
   | 'face.multiple'
@@ -177,6 +178,7 @@ export type HostEventType = Extract<
   | 'screen.denied'
   | 'screen.surface_rejected'
   | 'screen.stopped'
+  | 'screen.capture_skipped'
 >;
 
 export type ScreenFrameTrigger =
