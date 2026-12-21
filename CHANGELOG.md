@@ -9,7 +9,7 @@ The enclave is version-matched to the loader, so every release pins its own
 `https://enclave.proctorlink.com/<version>/enclave.html`. Upgrading the package
 upgrades the enclave with it, and your `Content-Security-Policy` needs no change.
 
-## 1.1.0 (unreleased)
+## 1.1.0 (2026-12-21)
 
 ### Added
 
@@ -17,7 +17,7 @@ upgrades the enclave with it, and your `Content-Security-Policy` needs no change
 - **Device & environment telemetry.** Added `ProctorLink.getDeviceInfo()` for pre-exam system checks and automatic `device.info` event emission (`collectDeviceInfo: true` by default) capturing OS, browser, CPU/memory/touch hints, display dimensions, multi-monitor `isExtended` flag, timezone, locale, network profile, and post-permission camera/virtual-camera inventory.
 - **Protocol v6.** Bumped `PROTOCOL_VERSION` from `4` to `6` for `pl:device-info` and `pl:screen-frame` (including `trigger` metadata).
 
-## 1.0.1 (unreleased)
+## 1.0.1 (2026-10-06)
 
 No change to the SDK's behaviour. Packaging and documentation only.
 
