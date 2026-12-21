@@ -16,12 +16,15 @@
 import {
   PROTOCOL_VERSION,
   MSG,
+  type DeviceInfo,
   type EnclaveInitConfig,
   type EnclaveToHost,
   type HostToEnclave,
+  type MediaDevicesSummary,
   type ProctorEvent,
   type ProctorEventType,
 } from '../shared/protocol';
+import { inspectMediaDevices } from '../shared/device';
 import { IngestClient } from './ingest';
 
 // Slightly higher res/quality than a liveness thumbnail: these frames feed
@@ -36,6 +39,12 @@ class Enclave {
   private authFailureNotified = false;
   private parentOrigin: string | null = null;
   private ingest: IngestClient | null = null;
+
+  private initialized = false;
+  private stopped = false;
+  private pendingMessages: HostToEnclave[] = [];
+  private hostDeviceInfo: DeviceInfo | null = null;
+  private mediaDevices: MediaDevicesSummary | undefined;
 
   private seq = 0;
   private stream: MediaStream | null = null;
@@ -64,7 +73,7 @@ class Enclave {
       // tab.hidden is a scored FLAG_TYPE, so a paused candidate was still losing
       // integrity points for switching tabs on a page they had legitimately been
       // sent to. That defeats the entire purpose of pausing.
-      if (this.paused) return;
+      if (!this.config || this.stopped || this.paused) return;
       this.emit(document.hidden ? 'tab.hidden' : 'tab.visible', 'enclave');
     });
 
@@ -91,14 +100,21 @@ class Enclave {
     navigator.mediaDevices?.addEventListener('devicechange', () => {
       // Same reasoning as visibilitychange above: nothing is being captured while
       // paused, so a device swap is not evidence about this attempt.
-      if (!this.config || this.paused) return;
-      navigator.mediaDevices
-        .enumerateDevices()
-        .then((devices) => {
-          const cameras = devices.filter((d) => d.kind === 'videoinput').length;
-          this.emit('device.changed', 'enclave', { cameras });
-        })
-        .catch(() => this.emit('device.changed', 'enclave'));
+      if (!this.config || this.stopped || this.paused) return;
+      void inspectMediaDevices().then((summary) => {
+        if (this.stopped || this.paused) return;
+        if (!summary) {
+          this.emit('device.changed', 'enclave');
+          return;
+        }
+        this.emit('device.changed', 'enclave', {
+          cameras: summary.videoInputs.length,
+          ...(summary.virtualCameraSuspected !== undefined
+            ? { virtualCameraSuspected: summary.virtualCameraSuspected }
+            : {}),
+          videoInputs: summary.videoInputs,
+        });
+      });
     });
 
     // Announce readiness. The parent replies with pl:init.
@@ -122,9 +138,35 @@ class Enclave {
     // Every later message must come from the pinned parent.
     if (e.origin !== this.parentOrigin || e.source !== window.parent) return;
 
+    if (msg.kind === MSG.UPDATE_TOKEN) {
+      this.ingest?.setToken(msg.jwt);
+      // Re-arm so a later expiry is reported again, and flush straight away:
+      // the queue holds everything that failed while the old token was dead.
+      this.authFailureNotified = false;
+      if (this.initialized) void this.ingest?.flushEvents();
+      return;
+    }
+
+    // Queue messages until resumePoint() initializes `this.seq` so early
+    // host events or device telemetry never collide with prior sequence numbers.
+    if (!this.initialized) {
+      this.pendingMessages.push(msg);
+      return;
+    }
+
+    this.dispatchHostMessage(msg);
+  }
+
+  private dispatchHostMessage(msg: HostToEnclave) {
+    if (this.stopped) return;
     if (msg.kind === MSG.HOST_EVENT) {
       const evt = msg.event;
       this.emit(evt.type, 'host', evt.data, evt.ts);
+    } else if (msg.kind === MSG.DEVICE_INFO) {
+      this.hostDeviceInfo = msg.info;
+      this.emitDeviceInfo();
+    } else if (msg.kind === MSG.SCREEN_FRAME) {
+      this.handleScreenFrame(msg);
     } else if (msg.kind === MSG.CAPTURE_IDENTITY) {
       void this.captureIdentity(msg.id);
     } else if (msg.kind === MSG.BEGIN_CAPTURE) {
@@ -133,17 +175,41 @@ class Enclave {
       this.pause();
     } else if (msg.kind === MSG.RESUME) {
       void this.resume();
-    } else if (msg.kind === MSG.UPDATE_TOKEN) {
-      this.ingest?.setToken(msg.jwt);
-      // Re-arm so a later expiry is reported again, and flush straight away:
-      // the queue holds everything that failed while the old token was dead.
-      this.authFailureNotified = false;
-      void this.ingest?.flushEvents();
     } else if (msg.kind === MSG.STOP) {
       // Absent flag means end, so an older host that never sends it keeps the
       // behaviour it has always had.
       void this.stop(msg.endSession !== false);
     }
+  }
+
+  private emitDeviceInfo() {
+    if (!this.hostDeviceInfo) return;
+    const payload: DeviceInfo = this.mediaDevices
+      ? { ...this.hostDeviceInfo, mediaDevices: this.mediaDevices }
+      : this.hostDeviceInfo;
+    this.emit('device.info', 'host', payload as unknown as Record<string, unknown>);
+  }
+
+  private handleScreenFrame(msg: Extract<HostToEnclave, { kind: 'pl:screen-frame' }>) {
+    if (!this.config || !this.ingest || this.stopped || this.paused) return;
+    const seq = ++this.seq;
+    const blob = new Blob([msg.buffer], { type: 'image/jpeg' });
+    void this.ingest.uploadFrame(seq, msg.ts, blob, 'screen');
+    this.emitRaw({
+      type: 'screen.frame.captured',
+      ts: msg.ts,
+      seq,
+      sessionId: this.config.sessionId,
+      source: 'enclave',
+      data: {
+        w: msg.w,
+        h: msg.h,
+        bytes: blob.size,
+        displaySurface: msg.displaySurface,
+        ...(msg.trigger ? { trigger: msg.trigger } : {}),
+        ...(msg.source ? { source: msg.source } : {}),
+      },
+    });
   }
 
   /**
@@ -264,14 +330,21 @@ class Enclave {
    */
   private async reacquireCamera(): Promise<boolean> {
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user' },
         audio: this.config!.captureAudio,
       });
+      if (this.stopped) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      this.stream = stream;
       this.video.srcObject = this.stream;
       await this.video.play().catch(() => undefined);
+      if (this.stopped) return false;
       return true;
     } catch (err) {
+      if (this.stopped) return false;
       const message = err instanceof Error ? err.message : String(err);
       this.emit('camera.denied', 'enclave', { error: message });
       this.setStatus('camera unavailable');
@@ -347,20 +420,43 @@ class Enclave {
     );
     this.emit('heartbeat', 'enclave');
 
+    this.initialized = true;
+    const queued = this.pendingMessages.splice(0, this.pendingMessages.length);
+    for (const queuedMsg of queued) {
+      this.dispatchHostMessage(queuedMsg);
+    }
+    if (this.stopped) return;
+
     await this.requestCamera();
   }
 
   private async requestCamera() {
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user' },
         audio: this.config!.captureAudio,
       });
+      if (this.stopped) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.stream = stream;
       this.video.srcObject = this.stream;
       await this.video.play().catch(() => undefined);
+      if (this.stopped) return;
+
+      this.mediaDevices = await inspectMediaDevices();
+      if (this.stopped) return;
 
       this.postUp({ kind: 'pl:permission', camera: 'granted' });
-      this.emit('camera.granted', 'enclave');
+      this.emit(
+        'camera.granted',
+        'enclave',
+        this.mediaDevices ? { mediaDevices: this.mediaDevices } : undefined,
+      );
+      if (this.hostDeviceInfo && this.mediaDevices) {
+        this.emitDeviceInfo();
+      }
       this.setStatus('recording');
 
       // With autoStartCapture false the camera comes up but nothing is recorded
@@ -372,6 +468,7 @@ class Enclave {
         this.setStatus('ready — waiting to start');
       }
     } catch (err) {
+      if (this.stopped) return;
       const message = err instanceof Error ? err.message : String(err);
       this.postUp({ kind: 'pl:permission', camera: 'denied', error: message });
       this.emit('camera.denied', 'enclave', { error: message });
@@ -459,6 +556,7 @@ class Enclave {
    * otherwise the report would show an attempt ending several times.
    */
   private async stop(endSession = true) {
+    this.stopped = true;
     window.clearInterval(this.frameTimer);
     window.clearInterval(this.heartbeatTimer);
     window.clearInterval(this.flushTimer);

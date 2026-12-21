@@ -7,9 +7,10 @@ for the lifetime of an exam screen. Drop it into your project and use it:
 import { useProctorSession } from './useProctorSession';
 
 export function ExamScreen({ attemptId, examId, userId }: Props) {
-  const { status, error, finish } = useProctorSession(
+  const { status, screenState, error, requestScreenShare, finish } = useProctorSession(
     { attemptId, examId, externalUserId: userId },
     (event) => console.debug('[proctor]', event.seq, event.type),
+    { screenShare: { mode: 'optional', requireEntireScreen: true } },
   );
 
   if (status === 'denied') {
@@ -19,6 +20,11 @@ export function ExamScreen({ attemptId, examId, userId }: Props) {
   return (
     <>
       {status === 'starting' && <Banner>Setting up proctoring…</Banner>}
+      {status === 'active' && screenState !== 'granted' && (
+        <button type="button" onClick={() => void requestScreenShare()}>
+          Share screen
+        </button>
+      )}
       {error && <Banner tone="warn">{error}</Banner>}
       <Questions onSubmit={() => { finish(); submitAnswers(); }} />
     </>

@@ -15,7 +15,14 @@
  *      two enclaves mount.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ProctorLink, type ProctorEvent, type ProctorSession } from '@proctorlink/sdk';
+import {
+  ProctorLink,
+  type ProctorEvent,
+  type ProctorSession,
+  type ScreenShareOptions,
+  type ScreenShareResult,
+  type ScreenShareState,
+} from '@proctorlink/sdk';
 
 type Attempt = {
   externalUserId: string;
@@ -26,9 +33,18 @@ type Attempt = {
 
 type MintResponse = { session_id: string; session_jwt: string };
 
+export type ProctorHookOptions = {
+  screenShare?: boolean | ScreenShareOptions;
+  collectDeviceInfo?: boolean;
+};
+
 export type ProctorState = {
   status: 'idle' | 'starting' | 'active' | 'denied' | 'error';
+  screenState: 'idle' | ScreenShareState;
   error?: string;
+  /** Must be called directly from a button click handler for getDisplayMedia(). */
+  requestScreenShare: () => Promise<ScreenShareResult>;
+  stopScreenShare: () => void;
   /** Ends the attempt server-side. Call it when the candidate submits. */
   finish: () => void;
 };
@@ -51,8 +67,10 @@ async function mint(attempt: Attempt): Promise<MintResponse> {
 export function useProctorSession(
   attempt: Attempt,
   onEvent?: (event: ProctorEvent) => void,
+  options?: ProctorHookOptions,
 ): ProctorState {
   const [status, setStatus] = useState<ProctorState['status']>('idle');
+  const [screenState, setScreenState] = useState<ProctorState['screenState']>('idle');
   const [error, setError] = useState<string>();
 
   const sessionRef = useRef<ProctorSession | null>(null);
@@ -77,11 +95,17 @@ export function useProctorSession(
         const session = ProctorLink.createSession({
           jwt: session_jwt,
           sessionId: session_id,
+          screenShare: options?.screenShare,
+          collectDeviceInfo: options?.collectDeviceInfo,
         });
         sessionRef.current = session;
 
         session.on('permission', ({ camera }) => {
           setStatus(camera === 'denied' ? 'denied' : 'active');
+        });
+
+        session.on('screen', ({ state }) => {
+          setScreenState(state);
         });
 
         session.on('error', ({ message }) => setError(message));
@@ -99,7 +123,9 @@ export function useProctorSession(
         session.onEvent((event) => onEventRef.current?.(event));
 
         await session.start();
-        if (!cancelled) setStatus((s) => (s === 'denied' ? s : 'active'));
+        if (!cancelled) {
+          setStatus((s: ProctorState['status']) => (s === 'denied' ? s : 'active'));
+        }
       } catch (err) {
         if (!cancelled) {
           setStatus('error');
@@ -120,6 +146,16 @@ export function useProctorSession(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt.attemptId]);
 
+  const requestScreenShare = useCallback(async (): Promise<ScreenShareResult> => {
+    const session = sessionRef.current;
+    if (!session) return { granted: false, error: 'session not started' };
+    return session.requestScreenShare();
+  }, []);
+
+  const stopScreenShare = useCallback(() => {
+    sessionRef.current?.stopScreenShare();
+  }, []);
+
   const finish = useCallback(() => {
     const session = sessionRef.current;
     if (!session) return;
@@ -127,7 +163,8 @@ export function useProctorSession(
     session.destroy();
     sessionRef.current = null;
     setStatus('idle');
+    setScreenState('idle');
   }, []);
 
-  return { status, error, finish };
+  return { status, screenState, error, requestScreenShare, stopScreenShare, finish };
 }
